@@ -9,11 +9,32 @@ question, not pinned, not universal-scoped, and sharing a domain with the
 query), then rank the survivors with BM25 over content plus
 triple-weighted canonical names and double-weighted aliases. Query terms
 that miss exactly still count when they are a near-prefix or one edit away
-from a document term (typo tolerance), a place-name question gets a boost
-for events naming a known city, and a score floor returns [] instead of
-guessing on empty-evidence cases. Standard library only, deterministic:
-every iteration that could affect the output runs in sorted order, so the
-same input always yields the same bytes.
+from a document term (typo tolerance). A place-name question boosts events
+naming a known city, but only when the event already relates to the query
+on vocabulary or entities, or through the live-verb link (query and event
+both use a live/reside/move word), so the city boost ranks candidates
+instead of inventing them. A score floor returns [] instead of guessing
+on empty-evidence cases. Standard library only, deterministic: every
+iteration that could affect the output runs in sorted order, so the same
+input always yields the same bytes.
+
+v3 changes over v2: city bonus gated on a positive pre-bonus score or a
+live-verb link (B1); the open-question shortcut only fires for queries
+that are nothing but meta phrasing (F1); score floor kept at 2.0 after
+measuring 1.0/1.5 (both lose dev-023 with no gain) (F2); top_k clamped
+to [0, 10] with defensive budget parsing (F7); avg_len guarded against
+zero (F4); events deduplicated by id before ranking (F9); request.scope
+accepted as a bare string (F10); main() exits 0 quietly on missing or
+broken input instead of crashing (F8).
+
+Note on B1: the literal gate (pre-bonus BM25/entity score > 0) drops the
+Lisbon case (dev-076) from 73 to 72, because its gold event "I moved to
+Lisbon in March." shares no stem with the query "Which city does the
+user live in?" ("live" vs "moved"). The live-verb link is the
+qualification that keeps Lisbon passing: the query's "live" and the
+event's "moved" are both in LIVE_WORDS, i.e. the event is about where
+the user lives. An unrelated city mention with no live verb (e.g. a
+character "meets in Lisbon") still gets no bonus.
 """
 
 import json
@@ -38,9 +59,22 @@ STOPWORDS = set(
 
 # A query that can only be answered by an open question or an unresolved
 # item has an empty gold set by the rules (open questions are never gold).
+# The shortcut only fires when the query is nothing but meta phrasing:
+# after the meta phrases are stripped, no content term may remain, so a
+# query such as "Is the shop still open on Sundays?" (shop, Sunday left)
+# still goes through normal retrieval.
 META_QUESTION = re.compile(
     r"open questions?|unresolved|undecided|not (yet )?decided|still open"
 )
+
+
+def is_meta_only_query(query_text):
+    """True when the query asks only to list open/unresolved items."""
+    lowered = (query_text or "").lower()
+    if not META_QUESTION.search(lowered):
+        return False
+    return not tokenize(META_QUESTION.sub(" ", lowered))
+
 
 # Single-token names of well-known cities, for "which city do I live in"
 # style questions whose answer is a place name with no shared vocabulary.
@@ -158,20 +192,41 @@ def validate(event, user, query_scopes):
 
 
 def retrieve(case):
+    if not isinstance(case, dict):
+        return []
     request = case.get("request") or {}
+    if not isinstance(request, dict):
+        request = {}
     events = case.get("events") or []
+    if not isinstance(events, list):
+        events = []
     query_text = request.get("query") or ""
     query_words = set(TOKEN_RE.findall(query_text.lower()))
     query = set(stem(word) for word in tokenize(query_text))
     if not query:
         return []
-    if META_QUESTION.search(query_text.lower()):
+    if is_meta_only_query(query_text):
         return []
     user = request.get("user")
     query_scopes = request.get("scope") or []
-    top_k = (request.get("budget") or {}).get("top_k") or TOP_K
+    if isinstance(query_scopes, str):
+        query_scopes = [query_scopes]
+    budget = request.get("budget")
+    top_k = budget.get("top_k") if isinstance(budget, dict) else None
+    if not isinstance(top_k, int) or isinstance(top_k, bool):
+        top_k = TOP_K
+    top_k = max(0, min(top_k, TOP_K))
 
-    docs = [event for event in events if validate(event, user, query_scopes)]
+    seen = set()
+    docs = []
+    for event in events:
+        if not isinstance(event, dict) or not isinstance(event.get("id"), str):
+            continue
+        if event["id"] in seen:
+            continue
+        seen.add(event["id"])
+        if validate(event, user, query_scopes):
+            docs.append(event)
     if not docs:
         return []
 
@@ -184,6 +239,7 @@ def retrieve(case):
             doc_freq[word] += 1
     total_docs = len(docs)
     avg_len = sum(sum(c.values()) for c in counts.values()) / total_docs
+    avg_len = max(avg_len, 1e-9)
 
     # Candidate terms for fuzzy matching, grouped by their first two
     # letters; each group sorted so the first matching candidate is fixed.
@@ -197,6 +253,7 @@ def retrieve(case):
         query_words & {"city", "town", "village"}
         or ("where" in query_words and query_words & LIVE_WORDS)
     )
+    query_live = bool(query_words & LIVE_WORDS)
 
     scored = []
     for event in docs:
@@ -226,10 +283,18 @@ def retrieve(case):
                         counter[cand] + 1.2 * (1 - 0.75 + 0.75 * length / avg_len)
                     )
                     break
-        if city_question and set(tokenize(event.get("content") or "")) & CITIES:
-            score += CITY_BONUS
         if query & entity_tokens(event):
             score += ENTITY_BONUS
+        # City boost only ranks events that already relate to the query:
+        # a lexical/entity score above zero, or the live-verb link (the
+        # query and the event both use a live/reside/move word, as in
+        # "Which city do I live in?" / "I moved to Lisbon in March.").
+        # It never invents evidence from a bare city mention on its own.
+        if city_question:
+            content_words = set(tokenize(event.get("content") or ""))
+            live_link = query_live and bool(content_words & LIVE_WORDS)
+            if (score > 0 or live_link) and content_words & CITIES:
+                score += CITY_BONUS
         scored.append((score, event["id"]))
 
     scored.sort(key=lambda item: (-item[0], item[1]))
@@ -241,14 +306,38 @@ def retrieve(case):
 def main(argv):
     if len(argv) >= 3:
         in_path, out_path = argv[1], argv[2]
-    else:
-        in_dir = "/input"
+        try:
+            with open(in_path, "r", encoding="utf-8") as handle:
+                case = json.load(handle)
+        except (OSError, ValueError):
+            try:
+                with open(out_path, "w", encoding="utf-8") as handle:
+                    handle.write("[]")
+            except OSError:
+                pass
+            return 0
+        answer = retrieve(case)
+        out_dir = os.path.dirname(out_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(answer))
+        return 0
+    in_dir = "/input"
+    try:
         names = sorted(name for name in os.listdir(in_dir) if name.endswith(".in"))
-        in_path = os.path.join(in_dir, names[0])
-        case_id = names[0][:-3]
-        out_path = os.path.join("/output", case_id + ".out")
-    with open(in_path, "r", encoding="utf-8") as handle:
-        case = json.load(handle)
+    except OSError:
+        return 0
+    if not names:
+        return 0
+    in_path = os.path.join(in_dir, names[0])
+    case_id = names[0][:-3]
+    out_path = os.path.join("/output", case_id + ".out")
+    try:
+        with open(in_path, "r", encoding="utf-8") as handle:
+            case = json.load(handle)
+    except (OSError, ValueError):
+        return 0
     answer = retrieve(case)
     out_dir = os.path.dirname(out_path)
     if out_dir:
