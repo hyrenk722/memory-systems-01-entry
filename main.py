@@ -11,7 +11,9 @@ triple-weighted canonical names and double-weighted aliases. Query terms
 that miss exactly still count when they are a near-prefix or one edit away
 from a document term (typo tolerance), a place-name question gets a boost
 for events naming a known city, and a score floor returns [] instead of
-guessing on empty-evidence cases. Standard library only, deterministic.
+guessing on empty-evidence cases. Standard library only, deterministic:
+every iteration that could affect the output runs in sorted order, so the
+same input always yields the same bytes.
 """
 
 import json
@@ -130,6 +132,31 @@ def entity_tokens(event):
     return set(stem(word) for word in names)
 
 
+def validate(event, user, query_scopes):
+    """Eligibility gate: True only when this event may be gold evidence."""
+    attrs = event.get("attributes") or {}
+    if event.get("owner") != user:
+        return False
+    if attrs.get("superseded_by"):
+        return False
+    if (attrs.get("epistemic_status") or "") in ("superseded", "archived"):
+        return False
+    if attrs.get("resolved_at"):
+        return False
+    if attrs.get("type") == "open_question":
+        return False
+    if attrs.get("pinned"):
+        return False
+    scope = attrs.get("scope")
+    if scope:
+        scope = scope if isinstance(scope, list) else [scope]
+        if "user:universal" in scope:
+            return False
+        if query_scopes and not set(scope) & set(query_scopes):
+            return False
+    return True
+
+
 def retrieve(case):
     request = case.get("request") or {}
     events = case.get("events") or []
@@ -144,30 +171,7 @@ def retrieve(case):
     query_scopes = request.get("scope") or []
     top_k = (request.get("budget") or {}).get("top_k") or TOP_K
 
-    # Eligibility gate and BM25 ranking, in one pass over the events.
-    docs = []
-    for event in events:
-        attrs = event.get("attributes") or {}
-        if event.get("owner") != user:
-            continue
-        if attrs.get("superseded_by"):
-            continue
-        if (attrs.get("epistemic_status") or "") in ("superseded", "archived"):
-            continue
-        if attrs.get("resolved_at"):
-            continue
-        if attrs.get("type") == "open_question":
-            continue
-        if attrs.get("pinned"):
-            continue
-        scope = attrs.get("scope")
-        if scope:
-            scope = scope if isinstance(scope, list) else [scope]
-            if "user:universal" in scope:
-                continue
-            if query_scopes and not set(scope) & set(query_scopes):
-                continue
-        docs.append(event)
+    docs = [event for event in events if validate(event, user, query_scopes)]
     if not docs:
         return []
 
@@ -181,10 +185,13 @@ def retrieve(case):
     total_docs = len(docs)
     avg_len = sum(sum(c.values()) for c in counts.values()) / total_docs
 
-    # Candidate terms for fuzzy matching, grouped by their first two letters.
+    # Candidate terms for fuzzy matching, grouped by their first two
+    # letters; each group sorted so the first matching candidate is fixed.
     by_prefix = defaultdict(list)
     for word in doc_freq:
         by_prefix[word[:2]].append(word)
+    for group in by_prefix.values():
+        group.sort()
 
     city_question = bool(
         query_words & {"city", "town", "village"}
@@ -196,7 +203,7 @@ def retrieve(case):
         counter = counts[event["id"]]
         length = sum(counter.values())
         score = 0.0
-        for word in query:
+        for word in sorted(query):
             if word in counter:
                 idf = math.log(1 + (total_docs - doc_freq[word] + 0.5) / (doc_freq[word] + 0.5))
                 score += idf * (counter[word] * 2.2) / (
@@ -204,7 +211,7 @@ def retrieve(case):
                 )
             elif len(word) >= 4:
                 for cand in by_prefix.get(word[:2], ()):  # typo tolerance
-                    if cand == word:
+                    if cand == word or counter[cand] == 0:
                         continue
                     if (cand.startswith(word) or word.startswith(cand)) and abs(
                         len(cand) - len(word)
